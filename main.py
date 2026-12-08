@@ -27,7 +27,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse, urldefrag
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 YOUTUBE_URL = "https://youtube.com/@hackers_colony_tech?si=gR59rqMsvY_X0v3s"
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -85,6 +85,32 @@ def enable_colors():
 
 def paint(text, color):
     return f"{color}{text}{C.RESET}"
+
+
+def report_destinations():
+    """Always save inside Termux; also save to shared phone storage when available."""
+    destinations = [Path.cwd() / "hco-reports"]
+    shared = Path.home() / "storage" / "shared" / "Download" / "HCO-SECRET-SENTINEL"
+    # Termux:API storage symlink is normally ~/storage/shared after termux-setup-storage.
+    if shared.parent.parent.exists():
+        destinations.append(shared / "hco-reports")
+    return destinations
+
+
+def save_reports_everywhere(target, findings, scanned_count):
+    saved = []
+    errors = []
+    for folder in report_destinations():
+        try:
+            json_file, html_file = write_reports(
+                target, findings, scanned_count, folder
+            )
+            saved.append((json_file, html_file))
+        except OSError as exc:
+            errors.append(f"{folder}: {exc}")
+    if not saved:
+        raise OSError("Could not save reports: " + "; ".join(errors))
+    return saved, errors
 
 
 def print_banner():
@@ -308,9 +334,12 @@ def scan_public_website(start_url, findings, seen):
 
     while queue and scanned < MAX_SITE_PAGES:
         url = urldefrag(queue.pop(0))[0]
-        if url in visited:
+        parsed_for_key = urlparse(url)
+        # Ignore query strings for duplicate detection (e.g. repeated login?next=... pages).
+        canonical = parsed_for_key._replace(query="", fragment="").geturl().rstrip("/") or url
+        if canonical in visited:
             continue
-        visited.add(url)
+        visited.add(canonical)
         parsed = urlparse(url)
         if (parsed.scheme != start.scheme or (parsed.hostname or "").lower() != allowed_host
                 or parsed.port != allowed_port):
@@ -318,12 +347,13 @@ def scan_public_website(start_url, findings, seen):
         try:
             content, content_type, final_url = fetch_text_url(url)
         except Exception as exc:
-            print(f"[!] Skipped {url}: {exc}")
+            print(paint(f"  [SKIP] {url}: {exc}", C.YELLOW))
             continue
         if content is None:
             continue
         scanned += 1
-        print(f"[+] Scanning page {scanned}: {final_url}")
+        print(paint(f"  [{scanned:02d}/{MAX_SITE_PAGES:02d}] SCANNING ", C.BOLD + C.CYAN)
+              + paint(final_url, C.WHITE))
         scan_text(content, final_url, "public website response", findings, seen)
 
         if "html" in content_type or "<html" in content[:500].lower():
@@ -434,34 +464,36 @@ def normalize_target(raw_target):
     return target
 
 
-def print_scan_summary(target, count, findings, json_file, html_file):
-    width = 68
+def print_scan_summary(target, count, findings, report_pairs, save_errors=None):
     print()
-    print(paint("╔" + "═" * (width - 2) + "╗", C.CYAN))
-    print(paint("║" + " " * 17 + "HCO SCAN SUMMARY" + " " * 35 + "║", C.BOLD + C.CYAN))
-    print(paint("╠" + "═" * (width - 2) + "╣", C.CYAN))
-    print(paint("║", C.CYAN) + f"  Target       : {target[:width-19]:<{width-19}}" + paint("║", C.CYAN))
-    print(paint("║", C.CYAN) + f"  Items scanned: {count:<{width-19}}" + paint("║", C.CYAN))
-    print(paint("║", C.CYAN) + f"  Findings     : {len(findings):<{width-19}}" + paint("║", C.CYAN))
-    print(paint("╚" + "═" * (width - 2) + "╝", C.CYAN))
+    print(paint("╔" + "═" * 62 + "╗", C.CYAN))
+    print(paint("║" + " " * 17 + "HCO SCAN SUMMARY" + " " * 29 + "║", C.BOLD + C.CYAN))
+    print(paint("╠" + "═" * 62 + "╣", C.CYAN))
+    print(paint("║", C.CYAN) + paint(f"  Target        : {target[:45]:<45}", C.WHITE) + paint("║", C.CYAN))
+    print(paint("║", C.CYAN) + paint(f"  Pages/files   : {count:<45}", C.WHITE) + paint("║", C.CYAN))
+    print(paint("║", C.CYAN) + paint(f"  Findings      : {len(findings):<45}", C.BOLD + (C.RED if findings else C.GREEN)) + paint("║", C.CYAN))
+    print(paint("╚" + "═" * 62 + "╝", C.CYAN))
 
     if findings:
-        print(paint("\n  POTENTIAL FINDINGS", C.BOLD + C.YELLOW))
+        print(paint("\n  ◆ POTENTIAL FINDINGS", C.BOLD + C.YELLOW))
         for index, item in enumerate(findings, 1):
-            severity_color = C.RED if item["severity"] == "CRITICAL" else (
-                C.YELLOW if item["severity"] in ("HIGH", "MEDIUM") else C.GREEN)
-            print(paint(f"\n  [{index:02d}] {item['severity']}", C.BOLD + severity_color)
-                  + paint(f"  •  {item['type']}", C.BOLD + C.WHITE))
-            print(paint("       File/page : ", C.DIM) + str(item["source"]))
-            print(paint("       Line      : ", C.DIM) + str(item["line"]))
-            print(paint("       Masked    : ", C.DIM) + paint(item["masked_value"], C.MAGENTA))
+            severity = item["severity"]
+            severity_color = C.RED if severity == "CRITICAL" else (
+                C.YELLOW if severity in ("HIGH", "MEDIUM") else C.GREEN)
+            print(paint(f"\n  [{index:02d}] {severity}", C.BOLD + severity_color)
+                  + paint(f"  |  {item['type']}", C.BOLD + C.WHITE))
+            print(paint("       Source : ", C.DIM) + str(item["source"]))
+            print(paint("       Line   : ", C.DIM) + str(item["line"]))
+            print(paint("       Value  : ", C.DIM) + paint(item["masked_value"], C.MAGENTA))
     else:
-        print(paint("\n  ✓ No matching secret patterns were detected in the scanned content.",
-                    C.BOLD + C.GREEN))
+        print(paint("\n  ✓ No matching secret patterns detected in scanned content.", C.BOLD + C.GREEN))
 
-    print(paint("\n  REPORT FILES", C.BOLD + C.CYAN))
-    print(paint("  HTML : ", C.GREEN) + str(html_file))
-    print(paint("  JSON : ", C.GREEN) + str(json_file))
+    print(paint("\n  ◆ REPORTS SAVED", C.BOLD + C.CYAN))
+    for json_file, html_file in report_pairs:
+        print(paint("  HTML  ", C.GREEN) + str(html_file))
+        print(paint("  JSON  ", C.GREEN) + str(json_file))
+    for error in (save_errors or []):
+        print(paint("  ! Could not save to one location: " + error, C.YELLOW))
     print(paint("\n  Note: Pattern matches are not proof that a credential is valid or active.", C.YELLOW))
 
 
@@ -499,8 +531,11 @@ def run_scan(target, history=False):
                 if warning:
                     print(paint("  ! " + warning, C.YELLOW))
 
-        json_file, html_file = write_reports(target, findings, count, Path("hco-reports"))
-        print_scan_summary(target, count, findings, json_file, html_file)
+        report_pairs, save_errors = save_reports_everywhere(target, findings, count)
+        print_scan_summary(target, count, findings, report_pairs, save_errors)
+        if any("storage" in str(folder) for folder in report_destinations()):
+            print(paint("\n  Tip: Phone copy is in Internal storage / Download / HCO-SECRET-SENTINEL / hco-reports",
+                        C.GREEN))
     finally:
         if temp_dir:
             shutil.rmtree(temp_dir.parent, ignore_errors=True)
