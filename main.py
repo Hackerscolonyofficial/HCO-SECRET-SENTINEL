@@ -27,7 +27,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse, urldefrag
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-VERSION = "2.1.0"
+VERSION = "2.2.1"
 YOUTUBE_URL = "https://youtube.com/@hackers_colony_tech?si=gR59rqMsvY_X0v3s"
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -54,6 +54,8 @@ RULES = [
     ("Bearer Token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"), "HIGH"),
     ("Database URL Credentials", re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^:\s/]+:[^@\s/]+@"), "HIGH"),
 ]
+SCAN_LOG = []
+
 ENTROPY_ASSIGNMENT = re.compile(
     r"""(?i)\b(?:secret|token|auth[_-]?key)\b\s*[:=]\s*['"]?([A-Za-z0-9_./+=-]{24,})"""
 )
@@ -159,16 +161,16 @@ def youtube_countdown():
     print(paint("│", C.MAGENTA) + "  After YouTube opens, come back here and press ENTER.")
     print(paint("╰──────────────────────────────────────────────────────────────╯", C.MAGENTA))
     print()
-    for number in range(9, 0, -1):
-        print("\\r" + paint(f"  ▶ Opening HCO YouTube in  {number}  ", C.BOLD + C.YELLOW),
+    for number in range(9, -1, -1):
+        print("\r" + paint(f"  ▶ Opening HCO YouTube in  {number}  ", C.BOLD + C.YELLOW),
               end="", flush=True)
         time.sleep(1)
-    print("\\n" + paint("  ↗ Opening YouTube channel...", C.BOLD + C.GREEN))
+    print("\n" + paint("  ↗ Opening YouTube channel...", C.BOLD + C.GREEN))
     opened = open_youtube()
     if not opened:
         print(paint("  ! Could not launch the app automatically. Open this link:", C.YELLOW))
         print(paint("  " + YOUTUBE_URL, C.CYAN))
-    input(paint("\\n  ← Come back to Termux and press ENTER to start scanning: ", C.BOLD + C.GREEN))
+    input(paint("\n  ← Come back to Termux and press ENTER to start scanning: ", C.BOLD + C.GREEN))
 
 def mask_secret(value):
     if len(value) <= 8:
@@ -202,16 +204,24 @@ def add_match(findings, seen, source, line_number, kind, severity, value, origin
 
 
 def scan_text(text, source, origin, findings, seen):
+    matched_types = set()
     for line_number, line in enumerate(text.splitlines(), start=1):
         for kind, pattern, severity in RULES:
             for match in pattern.finditer(line):
                 value = match.group(1) if match.lastindex else match.group(0)
+                before = len(findings)
                 add_match(findings, seen, source, line_number, kind, severity, value, origin)
+                if len(findings) > before:
+                    matched_types.add(kind)
         for match in ENTROPY_ASSIGNMENT.finditer(line):
             value = match.group(1)
             if shannon_entropy(value) >= 4.2:
+                before = len(findings)
                 add_match(findings, seen, source, line_number,
                           "High-entropy secret-like value", "MEDIUM", value, origin)
+                if len(findings) > before:
+                    matched_types.add("High-entropy secret-like value")
+    return sorted(matched_types)
 
 
 def scan_local_directory(root, findings, seen):
@@ -228,9 +238,11 @@ def scan_local_directory(root, findings, seen):
                 raw = path.read_bytes()
                 if b"\0" in raw[:4096]:
                     continue
-                scan_text(raw.decode("utf-8", errors="replace"),
-                          str(path.relative_to(root)), "local/repository file",
-                          findings, seen)
+                relative_name = str(path.relative_to(root))
+                matched = scan_text(raw.decode("utf-8", errors="replace"),
+                                    relative_name, "local/repository file",
+                                    findings, seen)
+                SCAN_LOG.append({"source": relative_name, "matched_types": matched})
                 scanned += 1
             except (OSError, ValueError):
                 continue
@@ -354,7 +366,8 @@ def scan_public_website(start_url, findings, seen):
         scanned += 1
         print(paint(f"  [{scanned:02d}/{MAX_SITE_PAGES:02d}] SCANNING ", C.BOLD + C.CYAN)
               + paint(final_url, C.WHITE))
-        scan_text(content, final_url, "public website response", findings, seen)
+        matched = scan_text(content, final_url, "public website response", findings, seen)
+        SCAN_LOG.append({"source": final_url, "matched_types": matched})
 
         if "html" in content_type or "<html" in content[:500].lower():
             parser = PageParser()
@@ -416,6 +429,8 @@ def write_reports(target, findings, scanned_count, output_dir):
         "scanned_at_utc": datetime.now(timezone.utc).isoformat(),
         "items_scanned": scanned_count,
         "finding_count": len(findings),
+        "page_file_results": SCAN_LOG,
+        "detection_categories": [kind for kind, _, _ in RULES] + ["High-entropy secret-like value"],
         "findings": findings,
         "notice": "Pattern matches only. Values are masked. Credentials are not tested or verified.",
     }
@@ -431,6 +446,31 @@ def write_reports(target, findings, scanned_count, output_dir):
     if not rows:
         rows.append("<tr><td colspan='6'>No pattern matches found.</td></tr>")
 
+    category_names = [kind for kind, _, _ in RULES] + ["High-entropy secret-like value"]
+    audit_rows = []
+    for entry in SCAN_LOG:
+        matched = set(entry["matched_types"])
+        source_findings = [item for item in findings if item["source"] == entry["source"]]
+        statuses = []
+        for category in category_names:
+            category_hits = [item for item in source_findings if item["type"] == category]
+            if category_hits:
+                values = " | ".join(html.escape(item["masked_value"]) for item in category_hits)
+                statuses.append(
+                    f"<li><b>{html.escape(category)}:</b> "
+                    f"<span class='found'>FOUND</span> — "
+                    f"<span class='masked'>{values}</span></li>"
+                )
+            else:
+                statuses.append(
+                    f"<li><b>{html.escape(category)}:</b> "
+                    f"<span class='not-found'>NOT FOUND</span></li>"
+                )
+        audit_rows.append("<section class='page'><h3>" + html.escape(entry["source"]) +
+                          "</h3><ul>" + "".join(statuses) + "</ul></section>")
+    if not audit_rows:
+        audit_rows.append("<p>No readable files/pages were recorded.</p>")
+
     html_doc = """<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>HCO SECRET SENTINEL Report</title>
@@ -439,10 +479,16 @@ body{background:#101510;color:#eaf5ec;font:15px system-ui;margin:24px}
 h1{color:#55ef91}table{border-collapse:collapse;width:100%}
 td,th{border:1px solid #45634d;padding:9px;text-align:left;overflow-wrap:anywhere}
 th{color:#55ef91}
+.page{border:1px solid #45634d;border-radius:10px;padding:12px;margin:12px 0}
+.page h3{overflow-wrap:anywhere;color:#7dd3fc}
+.found{color:#ff7777;font-weight:bold}.not-found{color:#62e69b;font-weight:bold}.masked{color:#d6a8ff}
 </style></head><body>
 <h1>HCO SECRET SENTINEL</h1><p>By Azhar - HCO Team</p>
 <p>Pattern matches only. Values are masked; active credentials are not verified.</p>
 """ + f"<p>Target: {html.escape(str(target))} | Files/pages: {scanned_count} | Findings: {len(findings)}</p>" + """
+<h2>Page / File Checks</h2><p>Each category is checked against scanned text only.</p>
+""" + "".join(audit_rows) + """
+<h2>Potential Matches</h2>
 <table><tr><th>Severity</th><th>Type</th><th>Source</th><th>Line</th>
 <th>Masked value</th><th>Origin</th></tr>""" + "".join(rows) + "</table></body></html>"
     html_path.write_text(html_doc, encoding="utf-8")
@@ -474,8 +520,24 @@ def print_scan_summary(target, count, findings, report_pairs, save_errors=None):
     print(paint("║", C.CYAN) + paint(f"  Findings      : {len(findings):<45}", C.BOLD + (C.RED if findings else C.GREEN)) + paint("║", C.CYAN))
     print(paint("╚" + "═" * 62 + "╝", C.CYAN))
 
+    print(paint("\n  ◆ PAGE / FILE CHECKLIST", C.BOLD + C.CYAN))
+    categories = [kind for kind, _, _ in RULES] + ["High-entropy secret-like value"]
+    for index, entry in enumerate(SCAN_LOG, 1):
+        matched = set(entry["matched_types"])
+        print(paint(f"\\n  [{index:02d}] ", C.BOLD + C.CYAN) + str(entry["source"]))
+        source_findings = [item for item in findings if item["source"] == entry["source"]]
+        for category in categories:
+            category_hits = [item for item in source_findings if item["type"] == category]
+            if category_hits:
+                print(paint(f"       {category}: FOUND", C.BOLD + C.RED))
+                for hit in category_hits:
+                    print(paint("          Matched value: ", C.DIM) +
+                          paint(hit["masked_value"], C.MAGENTA))
+            else:
+                print(paint(f"       {category}: NOT FOUND", C.GREEN))
+
     if findings:
-        print(paint("\n  ◆ POTENTIAL FINDINGS", C.BOLD + C.YELLOW))
+        print(paint("\n  ◆ POTENTIAL FINDINGS (MATCH DETAILS)", C.BOLD + C.YELLOW))
         for index, item in enumerate(findings, 1):
             severity = item["severity"]
             severity_color = C.RED if severity == "CRITICAL" else (
@@ -498,6 +560,7 @@ def print_scan_summary(target, count, findings, report_pairs, save_errors=None):
 
 
 def run_scan(target, history=False):
+    SCAN_LOG.clear()
     findings = []
     seen = set()
     temp_dir = None
